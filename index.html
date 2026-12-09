@@ -1,1 +1,405 @@
+# ===== 6. VERSI HTML (TANPA GRADIO) =====
+# Sel ini mengekspor seluruh hasil model ke SATU file "jelajahid.html" yang jalan murni di browser
+# (JavaScript), tanpa server & tanpa Gradio. File bisa dibuka dengan klik dua kali, dikirim lewat
+# WhatsApp/email, atau di-host gratis di GitHub Pages / Netlify.
+import json, itertools, html as _html
 
+PREVIEW  = True              # tampilkan pratinjau di dalam notebook (set False agar ukuran notebook tetap kecil)
+NAMA_HTML = "jelajahid.html"
+
+# ---------- 1) Siapkan data hasil model ----------
+R_all, M_all = buat_matriks(ratings)
+svd_all      = fit_svd(ratings, K_TERBAIK)            # prediksi rating SVD (user x tempat)
+pred_cbf_all = fit_cbf(ratings, sim_content)          # prediksi rating Content-Based
+
+# Skor popularitas (Bayesian average) untuk pengguna baru / cold-start
+gm_all = ratings["y"].mean(); m_prior = 5
+stat = ratings.groupby("p")["y"].agg(["mean", "count"]).reindex(range(N_PLACES))
+stat["mean"] = stat["mean"].fillna(gm_all); stat["count"] = stat["count"].fillna(0)
+skor_populer = ((stat["count"] * stat["mean"] + m_prior * gm_all) / (stat["count"] + m_prior)).values
+skor_populer = (skor_populer - R_MIN) / (R_MAX - R_MIN)
+
+daftar_kota = ["Semua"] + sorted(places["City"].unique())
+daftar_kat  = sorted(places["Category"].unique())
+assert len(daftar_kat) <= 8, "Terlalu banyak kategori untuk dihitung semua kombinasinya."
+
+def norm01(v):
+    v = np.asarray(v, dtype=float)
+    return v / v.max() if v.max() > 0 else v
+
+# Skor Content-Based untuk SEMUA kombinasi (kategori x kota) -> hasil identik dengan versi Python
+konten = {}
+for r in range(len(daftar_kat) + 1):
+    for kombinasi in itertools.combinations(range(len(daftar_kat)), r):
+        for ki, kota in enumerate(daftar_kota):
+            q = " ".join(daftar_kat[j] for j in kombinasi) + " " + (kota if kota != "Semua" else "")
+            if q.strip():
+                v = norm01(cosine_similarity(tfidf.transform([bersihkan(q)]), tfidf_matrix).ravel())
+                konten[",".join(map(str, kombinasi)) + "|" + str(ki)] = np.rint(v * 1000).astype(int).tolist()
+
+# Prediksi Content-Based untuk semua pasangan user-tempat (dipakai tab "Prediksi Rating")
+semua_p = np.arange(N_PLACES)
+cbf_mat = np.vstack([pred_cbf_all(np.full(N_PLACES, ui), semua_p) for ui in range(N_USERS)])
+
+user_ids = sorted(user2idx, key=user2idx.get)         # urutan = indeks baris matriks
+DATA = {
+    "kota": daftar_kota, "kat": daftar_kat, "alpha": float(ALPHA_TERBAIK),
+    "tempat": [{"n": r.Place_Name, "k": r.City, "c": r.Category, "h": int(r.Price),
+                "t": float(r.Time_Minutes), "r": round(float(r.Avg_Rating), 2)} for r in places.itertuples()],
+    "populer": np.round(skor_populer, 4).tolist(),
+    "sim":     np.rint(np.clip(sim_content, 0, 1) * 1000).astype(int).tolist(),
+    "konten":  konten,
+    "users":   [int(u) for u in user_ids],
+    "sudah":   [np.where(M_all[ui] > 0)[0].tolist() for ui in range(N_USERS)],
+    "svd":     np.rint(svd_all * 100).astype(int).tolist(),
+    "cbf":     np.rint(cbf_mat * 100).astype(int).tolist(),
+    "stat":    {"tempat": int(N_PLACES), "kota": int(places["City"].nunique()),
+                "user": int(N_USERS), "rating": int(len(ratings))},
+}
+data_json = json.dumps(DATA, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+
+# ---------- 2) Templat halaman (HTML + CSS + JavaScript) ----------
+TEMPLATE = r'''<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JelajahID — Rekomendasi Wisata Indonesia</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<style>
+@property --n {syntax:'<integer>'; initial-value:0; inherits:false}
+@property --p {syntax:'<number>';  initial-value:0; inherits:false}
+:root{--bg:#f2f8f7;--card:#ffffff;--text:#0f2a2a;--muted:#5d7472;--border:#d6e5e3;--field:#ffffff;
+      --primary:#0f766e;--accent:#14b8a6;--amber:#f59e0b;--shadow:0 6px 20px rgba(15,60,55,.08)}
+@media (prefers-color-scheme: dark){
+  :root{--bg:#0a1416;--card:#112326;--text:#e5f1f0;--muted:#8fa8a6;--border:#25423f;--field:#0d1d20;--shadow:0 6px 20px rgba(0,0,0,.35)}}
+*{box-sizing:border-box}
+body{margin:0;font-family:'Poppins',system-ui,-apple-system,Segoe UI,sans-serif;background:var(--bg);color:var(--text);line-height:1.5}
+.wrap{max-width:1180px;margin:0 auto;padding:20px 16px 40px}
+
+/* ---------- animasi ---------- */
+@keyframes slideUp{from{opacity:0;transform:translateY(26px) scale(.98)}to{opacity:1;transform:none}}
+@keyframes slideTab{from{opacity:0;transform:translateX(28px)}to{opacity:1;transform:none}}
+@keyframes fadeIn{from{opacity:0}to{opacity:1}}
+@keyframes growBar{from{width:0}}
+@keyframes countUp{from{--n:0}}
+@keyframes gaugeFill{from{--p:0}}
+@keyframes floaty{0%,100%{transform:translateY(0) rotate(-4deg)}50%{transform:translateY(-10px) rotate(4deg)}}
+@keyframes gradMove{0%{background-position:0% 50%}50%{background-position:100% 50%}100%{background-position:0% 50%}}
+@keyframes glow{0%,100%{box-shadow:0 0 0 0 rgba(245,158,11,.45)}50%{box-shadow:0 0 0 10px rgba(245,158,11,0)}}
+@keyframes popIn{0%{transform:scale(.3);opacity:0}70%{transform:scale(1.12)}100%{transform:scale(1);opacity:1}}
+@keyframes shine{from{transform:translateX(-120%) skewX(-20deg)}to{transform:translateX(260%) skewX(-20deg)}}
+@keyframes blobMove{0%,100%{transform:translate(0,0) scale(1)}50%{transform:translate(30px,-20px) scale(1.15)}}
+@keyframes shimmer{0%{background-position:-400px 0}100%{background-position:400px 0}}
+
+/* ---------- hero ---------- */
+.hero{position:relative;overflow:hidden;color:#fff;padding:30px 32px;border-radius:22px;margin-bottom:18px;
+  background:linear-gradient(120deg,#0f766e,#14b8a6,#f59e0b,#14b8a6,#0f766e);background-size:300% 300%;
+  animation:gradMove 14s ease infinite,slideUp .8s cubic-bezier(.22,1,.36,1) both;box-shadow:0 10px 30px rgba(15,118,110,.28)}
+.hero::before,.hero::after{content:"";position:absolute;border-radius:50%;background:rgba(255,255,255,.12);animation:blobMove 9s ease-in-out infinite}
+.hero::before{width:220px;height:220px;right:-60px;top:-80px}
+.hero::after{width:140px;height:140px;right:150px;bottom:-70px;animation-delay:-4s}
+.hero>*{position:relative;z-index:1}
+.hero h1{margin:0 0 6px;font-size:2rem;font-weight:800;letter-spacing:-.5px}
+.hero h1 .palm{display:inline-block;animation:floaty 4s ease-in-out infinite;transform-origin:bottom center}
+.hero p{margin:0;opacity:.95}
+.stats{display:flex;flex-wrap:wrap;gap:10px;margin-top:18px}
+.stat{background:rgba(255,255,255,.18);backdrop-filter:blur(6px);border-radius:14px;padding:8px 16px;
+  animation:popIn .6s cubic-bezier(.34,1.56,.64,1) both;transition:transform .2s}
+.stat:hover{transform:translateY(-4px) scale(1.05)}
+.stat:nth-child(1){animation-delay:.35s}.stat:nth-child(2){animation-delay:.45s}.stat:nth-child(3){animation-delay:.55s}.stat:nth-child(4){animation-delay:.65s}
+.stat b{display:block;font-size:1.25rem}.stat span{font-size:.78rem;opacity:.9}
+
+/* ---------- tab ---------- */
+.tabs{display:inline-flex;gap:6px;background:var(--card);border:1px solid var(--border);border-radius:999px;padding:5px;margin-bottom:16px;box-shadow:var(--shadow)}
+.tab{border:0;background:transparent;color:var(--muted);font:600 .92rem 'Poppins',sans-serif;padding:9px 20px;border-radius:999px;cursor:pointer;transition:all .25s}
+.tab:hover{color:var(--text)}
+.tab.on{background:linear-gradient(135deg,var(--primary),var(--accent));color:#fff;box-shadow:0 4px 12px rgba(20,184,166,.4)}
+.panel{display:none}.panel.on{display:block;animation:slideTab .5s cubic-bezier(.22,1,.36,1)}
+
+/* ---------- layout & form ---------- */
+.grid{display:grid;grid-template-columns:minmax(300px,4fr) 6fr;gap:20px;align-items:start}
+@media(max-width:860px){.grid{grid-template-columns:1fr}}
+.box{background:var(--card);border:1px solid var(--border);border-radius:20px;padding:20px;box-shadow:var(--shadow)}
+label.l{display:block;font-weight:600;font-size:.88rem;margin:14px 0 6px}
+label.l:first-child{margin-top:0}
+select,input[type=number]{width:100%;padding:10px 12px;border-radius:12px;border:1px solid var(--border);background:var(--field);color:var(--text);font:500 .92rem 'Poppins',sans-serif}
+select:focus,input:focus{outline:2px solid var(--accent);outline-offset:1px}
+input[type=range]{width:100%;accent-color:var(--accent)}
+.val{float:right;color:var(--primary);font-weight:700}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.cat{display:none}
+.catl{padding:6px 12px;border-radius:999px;border:1px solid var(--border);background:var(--field);cursor:pointer;font-size:.82rem;font-weight:500;transition:all .2s;user-select:none}
+.catl:hover{transform:translateY(-2px);border-color:var(--accent)}
+.cat:checked+.catl{background:linear-gradient(135deg,var(--primary),var(--accent));color:#fff;border-color:transparent;animation:popIn .35s both}
+details.adv{margin-top:16px;border:1px dashed var(--border);border-radius:14px;padding:10px 14px}
+details.adv summary{cursor:pointer;font-weight:600;font-size:.9rem}
+.btn{position:relative;overflow:hidden;width:100%;margin-top:18px;border:0;border-radius:14px;padding:13px;color:#fff;cursor:pointer;
+  font:700 1rem 'Poppins',sans-serif;background:linear-gradient(135deg,var(--primary),var(--accent));transition:transform .2s,box-shadow .2s}
+.btn:hover{transform:translateY(-2px);box-shadow:0 8px 20px rgba(20,184,166,.4)}
+.btn:active{transform:scale(.96)}
+.btn::after{content:"";position:absolute;top:0;left:0;width:40%;height:100%;background:linear-gradient(90deg,transparent,rgba(255,255,255,.4),transparent);transform:translateX(-120%) skewX(-20deg)}
+.btn:hover::after{animation:shine .8s ease}
+.ex{margin-top:14px;font-size:.82rem;color:var(--muted)}
+.ex button{margin:4px 6px 0 0;border:1px solid var(--border);background:var(--field);color:var(--text);border-radius:999px;padding:5px 12px;cursor:pointer;font:500 .8rem 'Poppins',sans-serif;transition:all .2s}
+.ex button:hover{border-color:var(--accent);transform:translateY(-2px)}
+
+/* ---------- hasil ---------- */
+.info{border-left:5px solid var(--accent);padding:10px 16px;border-radius:10px;background:rgba(20,184,166,.09);margin-bottom:14px;animation:slideUp .5s both}
+.info h3{margin:0 0 6px;font-size:1rem}.info ul{margin:6px 0;padding-left:20px}.info p{margin:6px 0}
+.card{display:flex;gap:16px;align-items:center;padding:16px 18px;margin-bottom:12px;position:relative;overflow:hidden;
+  border:1px solid var(--border);border-radius:18px;background:var(--card);box-shadow:var(--shadow);
+  animation:slideUp .6s cubic-bezier(.22,1,.36,1) both;transition:transform .25s cubic-bezier(.22,1,.36,1),box-shadow .25s,border-color .25s}
+.card:hover{transform:translateY(-4px) scale(1.012);border-color:var(--accent);box-shadow:0 12px 28px rgba(20,184,166,.22)}
+.card::after{content:"";position:absolute;top:0;left:0;width:35%;height:100%;pointer-events:none;background:linear-gradient(90deg,transparent,rgba(255,255,255,.25),transparent);transform:translateX(-120%) skewX(-20deg)}
+.card:hover::after{animation:shine .9s ease}
+.rank{flex:0 0 46px;height:46px;border-radius:14px;display:grid;place-items:center;font-weight:800;font-size:1.15rem;color:#fff;
+  background:linear-gradient(135deg,#0f766e,#14b8a6);animation:popIn .6s .25s cubic-bezier(.34,1.56,.64,1) both}
+.card:first-child .rank{background:linear-gradient(135deg,#f59e0b,#fbbf24);animation:popIn .6s .25s both,glow 2.2s 1s infinite}
+.body{flex:1;min-width:0}
+.title{font-weight:700;font-size:1.05rem}
+.sub{font-size:.85rem;color:var(--muted);margin-bottom:8px}
+.tags{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px}
+.tag{font-size:.75rem;padding:3px 10px;border-radius:999px;background:rgba(20,184,166,.15);color:var(--primary);font-weight:600;transition:transform .2s}
+.tag:hover{transform:translateY(-2px) scale(1.06)}
+.tag.price{background:rgba(245,158,11,.18);color:#b45309}.tag.star{background:rgba(234,179,8,.18);color:#a16207}
+@media(prefers-color-scheme:dark){.tag{color:#5eead4}.tag.price{color:#fbbf24}.tag.star{color:#fde047}}
+.bar{height:7px;border-radius:99px;background:rgba(127,127,127,.2);overflow:hidden}
+.bar>div{width:var(--w);height:100%;border-radius:99px;background:linear-gradient(90deg,#14b8a6,#f59e0b);animation:growBar 1.1s .35s cubic-bezier(.22,1,.36,1) both}
+.score{flex:0 0 78px;text-align:center}
+.score b{display:block;font-size:1.35rem;color:var(--primary);counter-reset:num var(--n);animation:countUp 1.2s .35s cubic-bezier(.22,1,.36,1) both}
+.score b::after{content:counter(num) "%"}
+.score span{font-size:.7rem;color:var(--muted)}
+.empty{text-align:center;padding:48px 20px;border:2px dashed var(--border);border-radius:18px;color:var(--muted);animation:fadeIn .8s both}
+.empty .big{font-size:2.8rem;display:inline-block;animation:floaty 3.5s ease-in-out infinite}
+.empty h3{color:var(--text);margin:6px 0}
+.skel{height:92px;border-radius:18px;margin-bottom:12px;background:linear-gradient(90deg,rgba(127,127,127,.12) 25%,rgba(127,127,127,.25) 50%,rgba(127,127,127,.12) 75%);background-size:800px 100%;animation:shimmer 1.1s infinite linear}
+details.det{margin-top:8px}
+details.det summary{cursor:pointer;font-weight:600;padding:8px 0}
+.tw{overflow-x:auto;animation:fadeIn .5s both}
+table{width:100%;border-collapse:collapse;font-size:.82rem}
+th,td{padding:7px 10px;border-bottom:1px solid var(--border);text-align:left;white-space:nowrap}
+th{color:var(--muted);font-weight:600}
+
+/* ---------- gauge ---------- */
+.gw{display:flex;gap:24px;align-items:center;flex-wrap:wrap;padding:20px;border-radius:18px;border:1px solid var(--border);background:var(--card);box-shadow:var(--shadow);animation:slideUp .6s cubic-bezier(.22,1,.36,1) both}
+.gauge{width:150px;height:150px;border-radius:50%;display:grid;place-items:center;flex:0 0 150px;background:conic-gradient(var(--accent) calc(var(--p)*1%),rgba(127,127,127,.2) 0);animation:gaugeFill 1.4s .2s cubic-bezier(.22,1,.36,1) both}
+.gauge::before{content:"";grid-area:1/1;width:116px;height:116px;border-radius:50%;background:var(--card)}
+.gauge>div{grid-area:1/1;text-align:center;z-index:1}
+.gauge b{font-size:1.9rem;color:var(--primary)}.gauge small{display:block;color:var(--muted)}
+.gi{flex:1;min-width:220px}.gi h3{margin:0}
+.verdict{display:inline-block;padding:6px 14px;border-radius:999px;font-weight:700;margin-top:8px;animation:popIn .6s .9s both}
+.verdict.ok{background:rgba(20,184,166,.18);color:var(--primary)}.verdict.bad{background:rgba(239,68,68,.15);color:#dc2626}
+.row2{display:grid;grid-template-columns:1fr 2fr;gap:14px}
+@media(max-width:640px){.row2{grid-template-columns:1fr}}
+.foot{text-align:center;color:var(--muted);font-size:.8rem;margin-top:26px}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hero">
+    <h1><span class="palm">🌴</span> JelajahID</h1>
+    <p>Rekomendasi wisata Indonesia yang dipersonalisasi — Hybrid Content-Based (TF-IDF) + Collaborative Filtering (SVD).</p>
+    <div class="stats" id="stats"></div>
+  </div>
+
+  <div class="tabs">
+    <button class="tab on" data-tab="rek">🔎 Rekomendasi Wisata</button>
+    <button class="tab" data-tab="pred">⭐ Prediksi Rating</button>
+  </div>
+
+  <!-- TAB 1 -->
+  <section class="panel on" id="rek">
+    <div class="grid">
+      <div class="box">
+        <label class="l" for="kota">📍 Kota</label>
+        <select id="kota"></select>
+        <label class="l">🏷️ Kategori wisata (boleh pilih banyak)</label>
+        <div class="chips" id="kat"></div>
+        <label class="l" for="budget">💰 Budget maksimum tiket <span class="val" id="vBudget"></span></label>
+        <input type="range" id="budget" min="0" step="5000">
+        <label class="l" for="topn">🔢 Jumlah rekomendasi <span class="val" id="vTopn"></span></label>
+        <input type="range" id="topn" min="3" max="15" step="1" value="5">
+        <details class="adv">
+          <summary>⚙️ Personalisasi lanjutan</summary>
+          <label class="l" for="fav">❤️ Tempat favorit (opsional)</label>
+          <select id="fav"></select>
+          <label class="l" for="uid">🙋 User ID (kosongkan jika pengguna baru)</label>
+          <input type="number" id="uid" min="1" placeholder="mis. 1">
+          <label class="l" for="alpha">Bobot Content-Based (α) <span class="val" id="vAlpha"></span></label>
+          <input type="range" id="alpha" min="0" max="1" step="0.1">
+          <div style="font-size:.75rem;color:var(--muted)">0 = Collaborative Filtering murni · 1 = konten murni</div>
+        </details>
+        <button class="btn" id="go">🔎 Cari Rekomendasi</button>
+        <div class="ex" id="ex"></div>
+      </div>
+      <div id="hasil"></div>
+    </div>
+  </section>
+
+  <!-- TAB 2 -->
+  <section class="panel" id="pred">
+    <div class="box" style="margin-bottom:16px">
+      <p style="margin-top:0">Prediksi rating yang akan diberikan seorang pengguna pada suatu tempat.</p>
+      <div class="row2">
+        <div><label class="l" for="puid">🙋 User ID</label><input type="number" id="puid" min="1" value="1"></div>
+        <div><label class="l" for="pplace">📍 Nama tempat wisata</label><select id="pplace"></select></div>
+      </div>
+      <button class="btn" id="pgo" style="max-width:280px">⭐ Prediksi Rating</button>
+    </div>
+    <div id="phasil"></div>
+  </section>
+
+  <div class="foot">Proyek Tugas Besar Kecerdasan Buatan — dataset: Indonesia Tourism Destination (Kaggle, aprabowo).</div>
+</div>
+
+<script id="data" type="application/json">__DATA__</script>
+<script>
+const D = JSON.parse(document.getElementById('data').textContent);
+const $ = s => document.querySelector(s);
+const esc = s => String(s).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+const rupiah = x => x === 0 ? 'Gratis' : 'Rp ' + Math.round(x).toLocaleString('id-ID');
+const IKON = {"Budaya":"🏛️","Taman Hiburan":"🎡","Cagar Alam":"🌿","Bahari":"🏖️","Pusat Perbelanjaan":"🛍️","Tempat Ibadah":"🕌"};
+const RMIN = 1, RMAX = 5, N = D.tempat.length;
+const maxHarga = Math.max(...D.tempat.map(t => t.h));
+const userIdx = new Map(D.users.map((u, i) => [u, i]));
+const KOSONG = '<div class="empty"><div class="big">🧭</div><h3>Mau jelajah ke mana?</h3><p>Pilih kota, kategori, dan budget, lalu tekan <b>Cari Rekomendasi</b>.</p></div>';
+
+/* ---------- inisialisasi tampilan ---------- */
+$('#stats').innerHTML = [[D.stat.tempat,'Destinasi'],[D.stat.kota,'Kota'],[D.stat.user,'Pengguna'],[D.stat.rating.toLocaleString('id-ID'),'Rating']]
+  .map(([a,b]) => `<div class="stat"><b>${a}</b><span>${b}</span></div>`).join('');
+$('#kota').innerHTML = D.kota.map((k, i) => `<option value="${i}">${esc(k)}</option>`).join('');
+$('#kat').innerHTML = D.kat.map((k, i) => `<span><input class="cat" type="checkbox" id="c${i}" value="${i}"><label class="catl" for="c${i}">${IKON[k]||'📌'} ${esc(k)}</label></span>`).join('');
+const urut = D.tempat.map((t, i) => [t.n, i]).sort((a, b) => a[0].localeCompare(b[0]));
+$('#fav').innerHTML = '<option value="">(Tidak ada)</option>' + urut.map(([n, i]) => `<option value="${i}">${esc(n)}</option>`).join('');
+$('#pplace').innerHTML = urut.map(([n, i]) => `<option value="${i}">${esc(n)}</option>`).join('');
+$('#budget').max = maxHarga; $('#budget').value = maxHarga; $('#alpha').value = D.alpha;
+function sinkron() {
+  $('#vBudget').textContent = rupiah(+$('#budget').value);
+  $('#vTopn').textContent = $('#topn').value;
+  $('#vAlpha').textContent = (+$('#alpha').value).toFixed(1);
+}
+['budget','topn','alpha'].forEach(id => $('#'+id).addEventListener('input', sinkron)); sinkron();
+$('#hasil').innerHTML = KOSONG;
+
+document.querySelectorAll('.tab').forEach(b => b.addEventListener('click', () => {
+  document.querySelectorAll('.tab').forEach(x => x.classList.toggle('on', x === b));
+  document.querySelectorAll('.panel').forEach(p => p.classList.toggle('on', p.id === b.dataset.tab));
+}));
+
+/* ---------- logika rekomendasi (sama dengan versi Python) ---------- */
+function rekomendasi() {
+  const kotaI = +$('#kota').value, kota = D.kota[kotaI];
+  const kats = [...document.querySelectorAll('.cat:checked')].map(e => +e.value).sort((a, b) => a - b);
+  const budget = +$('#budget').value, alpha = +$('#alpha').value, topN = +$('#topn').value;
+  const favI = $('#fav').value === '' ? -1 : +$('#fav').value;
+  const uidTxt = $('#uid').value.trim();
+  const ui = uidTxt !== '' && userIdx.has(+uidTxt) ? userIdx.get(+uidTxt) : null;
+
+  // 1) skor Content-Based
+  let c, modeC;
+  if (favI >= 0) {
+    const row = D.sim[favI], mx = Math.max(...row);
+    c = row.map(v => mx > 0 ? v / mx : 0); modeC = `mirip dengan <b>${esc(D.tempat[favI].n)}</b>`;
+  } else if (kats.length || kotaI > 0) {
+    c = D.konten[kats.join(',') + '|' + kotaI].map(v => v / 1000); modeC = 'sesuai kategori/kota pilihanmu';
+  } else { c = new Array(N).fill(0); modeC = 'tanpa preferensi konten'; }
+
+  // 2) skor Collaborative Filtering (User ID valid) atau popularitas (cold-start)
+  let cf, modeCF;
+  if (ui !== null) { cf = D.svd[ui].map(v => (v / 100 - RMIN) / (RMAX - RMIN)); modeCF = `preferensi User ${uidTxt} (Collaborative Filtering SVD)`; }
+  else {
+    cf = D.populer;
+    modeCF = uidTxt !== '' ? `popularitas tempat (User ID ${esc(uidTxt)} tidak ditemukan → diperlakukan sebagai pengguna baru)` : 'popularitas tempat (pengguna baru / cold-start)';
+  }
+
+  // 3) gabungkan (Hybrid) + 4) filter
+  const sudah = ui !== null ? new Set(D.sudah[ui]) : new Set();
+  const kandidat = [];
+  for (let i = 0; i < N; i++) {
+    const t = D.tempat[i];
+    if (t.h > budget) continue;
+    if (kotaI > 0 && t.k !== kota) continue;
+    if (kats.length && !kats.includes(D.kat.indexOf(t.c))) continue;
+    if (sudah.has(i) || i === favI) continue;
+    kandidat.push({i, c: c[i], cf: cf[i], s: alpha * c[i] + (1 - alpha) * cf[i]});
+  }
+  if (!kandidat.length) return `<div class="empty"><div class="big">😕</div><h3>Belum ada yang cocok</h3><p>Coba naikkan budget atau longgarkan filter kota/kategori.</p></div>`;
+  kandidat.sort((a, b) => b.s - a.s);
+  const top = kandidat.slice(0, topN);
+
+  const biaya = top.slice(0, 3).reduce((a, r) => a + D.tempat[r.i].h, 0);
+  const jam = top.slice(0, 3).reduce((a, r) => a + D.tempat[r.i].t, 0) / 60;
+  const t0 = D.tempat[top[0].i];
+  const info = `<div class="info"><h3>✅ Rekomendasi siap!</h3><ul>
+      <li><b>Komponen konten:</b> ${modeC}</li><li><b>Komponen CF:</b> ${modeCF}</li><li><b>Bobot α (konten):</b> ${alpha.toFixed(1)}</li></ul>
+      <p>🏆 <b>Pilihan utama:</b> ${esc(t0.n)} (${esc(t0.k)}, ${esc(t0.c)})</p>
+      <p>🎒 <b>Itinerari 3 teratas:</b> estimasi tiket <b>${rupiah(biaya)}</b> dan durasi kunjungan ± <b>${jam.toFixed(1)} jam</b>.</p></div>`;
+
+  const kartu = top.map((r, n) => {
+    const t = D.tempat[r.i], pct = Math.max(0, Math.min(100, Math.floor(r.s * 100))), d = (n * 0.09).toFixed(2), d2 = (0.35 + n * 0.09).toFixed(2);
+    return `<div class="card" style="animation-delay:${d}s"><div class="rank">${n + 1}</div><div class="body">
+      <div class="title">${esc(t.n)}</div><div class="sub">📍 ${esc(t.k)}</div>
+      <div class="tags"><span class="tag">${IKON[t.c] || '📌'} ${esc(t.c)}</span><span class="tag price">🎟️ ${rupiah(t.h)}</span><span class="tag star">⭐ ${t.r.toFixed(2)}</span></div>
+      <div class="bar"><div style="--w:${pct}%;animation-delay:${d2}s"></div></div></div>
+      <div class="score"><b style="--n:${pct};animation-delay:${d2}s"></b><span>kecocokan</span></div></div>`;
+  }).join('');
+
+  const baris = top.map((r, n) => { const t = D.tempat[r.i];
+    return `<tr><td>${n + 1}</td><td>${esc(t.n)}</td><td>${esc(t.k)}</td><td>${esc(t.c)}</td><td>${rupiah(t.h)}</td><td>${t.r.toFixed(2)}</td><td>${r.c.toFixed(3)}</td><td>${r.cf.toFixed(3)}</td><td>${r.s.toFixed(3)}</td></tr>`; }).join('');
+  const detail = `<details class="det"><summary>📊 Detail skor (tabel)</summary><div class="tw"><table><thead><tr><th>#</th><th>Nama Tempat</th><th>Kota</th><th>Kategori</th><th>Harga</th><th>Rating</th><th>Skor Konten</th><th>Skor CF/Populer</th><th>Skor Akhir</th></tr></thead><tbody>${baris}</tbody></table></div></details>`;
+  return info + kartu + detail;
+}
+
+let timer;
+$('#go').addEventListener('click', () => {
+  $('#hasil').innerHTML = '<div class="skel"></div><div class="skel"></div><div class="skel"></div>';   // efek loading singkat
+  clearTimeout(timer); timer = setTimeout(() => { $('#hasil').innerHTML = rekomendasi(); }, 380);
+  if (window.innerWidth < 860) $('#hasil').scrollIntoView({behavior: 'smooth', block: 'start'});
+});
+
+/* contoh cepat */
+[{k:'Yogyakarta',c:['Budaya'],b:50000},{k:'Bandung',c:['Cagar Alam'],b:maxHarga},{k:'Semua',c:['Bahari'],b:maxHarga}]
+  .filter(e => D.kota.includes(e.k) && e.c.every(x => D.kat.includes(x)))
+  .forEach(e => { const b = document.createElement('button'); b.textContent = `${e.k} · ${e.c.join(', ')}`;
+    b.onclick = () => { $('#kota').value = D.kota.indexOf(e.k); document.querySelectorAll('.cat').forEach(x => x.checked = e.c.includes(D.kat[+x.value]));
+      $('#budget').value = e.b; $('#fav').value = ''; $('#uid').value = ''; sinkron(); $('#go').click(); };
+    $('#ex').appendChild(b); });
+if ($('#ex').children.length) $('#ex').insertAdjacentHTML('afterbegin', '✨ Coba contoh cepat:<br>');
+
+/* ---------- prediksi rating ---------- */
+$('#pgo').addEventListener('click', () => {
+  const uid = +$('#puid').value, pi = +$('#pplace').value;
+  if (!userIdx.has(uid)) {
+    $('#phasil').innerHTML = `<div class="empty"><div class="big">🔍</div><p>User ID tidak ditemukan. Gunakan ID antara ${D.users[0]} – ${D.users[D.users.length - 1]}.</p></div>`; return; }
+  const ui = userIdx.get(uid), rs = D.svd[ui][pi] / 100, rc = D.cbf[ui][pi] / 100;
+  const rh = Math.min(RMAX, Math.max(RMIN, D.alpha * rc + (1 - D.alpha) * rs));
+  const ok = rh >= 3.5, pernah = D.sudah[ui].includes(pi);
+  $('#phasil').innerHTML = `<div class="gw"><div class="gauge" style="--p:${Math.round(rh / 5 * 100)}"><div><b>${rh.toFixed(2)}</b><small>dari 5</small></div></div>
+    <div class="gi"><h3>User ${uid} → ${esc(D.tempat[pi].n)}</h3>
+    <table><tr><td>Content-Based</td><td><b>${rc.toFixed(2)}</b></td></tr><tr><td>SVD (Collaborative Filtering)</td><td><b>${rs.toFixed(2)}</b></td></tr>
+    <tr><td>Hybrid (α=${D.alpha})</td><td><b>${rh.toFixed(2)}</b></td></tr></table>
+    <span class="verdict ${ok ? 'ok' : 'bad'}">${ok ? '👍 Direkomendasikan' : '👎 Kurang direkomendasikan'}</span>
+    ${pernah ? '<p><i>Catatan: user ini sudah pernah menilai tempat tersebut.</i></p>' : ''}</div></div>`;
+});
+</script>
+</body>
+</html>'''
+
+# ---------- 3) Tulis file, pratinjau, unduh ----------
+halaman = TEMPLATE.replace("__DATA__", data_json)
+with open(NAMA_HTML, "w", encoding="utf-8") as f:
+    f.write(halaman)
+print(f"✅ File dibuat: {NAMA_HTML}  ({os.path.getsize(NAMA_HTML) / 1e6:.1f} MB)")
+
+if PREVIEW:
+    from IPython.display import HTML, display
+    display(HTML(f'<iframe srcdoc="{_html.escape(halaman, quote=True)}" '
+                 f'style="width:100%;height:900px;border:0;border-radius:16px"></iframe>'))
+try:
+    from google.colab import files
+    files.download(NAMA_HTML)                         # otomatis terunduh ke komputer
+except Exception:
+    print("Buka file", NAMA_HTML, "langsung di browser.")
